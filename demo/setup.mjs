@@ -85,6 +85,7 @@ log("moved aside:", fs.readdirSync(ASIDE).join(", ") || "nothing");
 const TOOLS = path.join(path.dirname(PROJECT), "bin");
 fs.mkdirSync(TOOLS, { recursive: true });
 fs.copyFileSync(path.join(REPO, "herdr-park"), path.join(TOOLS, "herdr-park"));
+fs.copyFileSync(path.join(REPO, "wake_screen.py"), path.join(TOOLS, "wake_screen.py"));
 fs.chmodSync(path.join(TOOLS, "herdr-park"), 0o755);
 const zdot = path.join(DEMO, "zdotdir");
 fs.mkdirSync(zdot, { recursive: true });
@@ -93,8 +94,9 @@ fs.writeFileSync(
   `PROMPT='%F{245}storefront-api%f %F{110}❯%f '\nRPROMPT=''\nexport PATH="${TOOLS}:$PATH"\nunsetopt BEEP\nsetopt interactivecomments\n`,
 );
 
-// 4. An isolated herdr server ("demo"), never your real session.
+// 4. An isolated herdr server ("demo"), never your real session, with the demo's own herdr config.
 env.ZDOTDIR = zdot;
+env.HERDR_CONFIG_PATH = path.join(DEMO, "herdr-config.toml");
 spawn("herdr", ["--session", "demo", "server"], { env, detached: true, stdio: "ignore" }).unref();
 for (let i = 0; i < 40 && !fs.existsSync(SOCK); i++) await sleep(250);
 await sleep(500);

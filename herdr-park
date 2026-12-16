@@ -24,6 +24,10 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import wake_screen  # noqa: E402 - lives beside this script, which may be run through a symlink
 
 PLUGIN_ID = "herdr-park"
 HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
@@ -35,6 +39,8 @@ SESSION = hashlib.sha1((os.environ.get("HERDR_SOCKET_PATH") or "default").encode
 LIVE = os.path.join(STATE_DIR, f"live-{SESSION}.json")
 INDEX = os.path.join(STATE_DIR, "index.json")
 ERROR_LOG = os.path.join(STATE_DIR, "error.log")
+WAKE_DIR = os.path.join(STATE_DIR, "wake")   # per hibernated session: <id>.ansi screen, <id>.ready
+LOCK_DIR = os.path.join(STATE_DIR, "locks")
 LEGACY_DIR = os.path.expanduser("~/.local/share/herdr-park")
 CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 SELF = os.path.realpath(__file__)
@@ -61,9 +67,42 @@ class HerdrError(Exception):
 
 def herdr(*args):
     p = subprocess.run([HERDR, *args], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise HerdrError(f"herdr {' '.join(args)}: {(p.stderr or p.stdout).strip()}")
-    return json.loads(p.stdout)["result"] if p.stdout.strip() else {}
+    return herdr_output(args, p.returncode, p.stdout, p.stderr)
+
+
+def herdr_async(*args):
+    """Start a herdr command without waiting for its answer; herdr_result() collects it."""
+    return subprocess.Popen([HERDR, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def herdr_result(proc, timeout=15):
+    args = proc.args[1:]
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise HerdrError(f"herdr {' '.join(args)}: no answer within {timeout}s") from None
+    return herdr_output(args, proc.returncode, out, err)
+
+
+def herdr_output(args, returncode, out, err):
+    if returncode != 0:
+        raise HerdrError(f"herdr {' '.join(args)}: {(err or out).strip()}")
+    try:
+        return json.loads(out)["result"] if out.strip() else {}
+    except (ValueError, KeyError) as e:
+        raise HerdrError(f"herdr {' '.join(args)}: unreadable answer ({e})") from None
+
+
+def wait_for(condition, timeout, interval=0.01):
+    """Poll until condition() is true. False if it wasn't within timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
 
 
 def read_json(path, default):
@@ -98,6 +137,19 @@ def locked():
 
 
 @contextlib.contextmanager
+def exclusive(name, busy_message):
+    """Hold a named lock for the block. Raises at once, with busy_message, if another process holds it."""
+    ensure_state()
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    with open(os.path.join(LOCK_DIR, re.sub(r"[^\w.-]", "_", name)), "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HerdrError(busy_message) from None
+        yield
+
+
+@contextlib.contextmanager
 def store():
     with locked():
         entries = read_json(PARKED, [])
@@ -114,8 +166,28 @@ def key(entry):
     return entry["agents"][0].get("session_id")
 
 
+def sessions(entry):
+    return {a.get("session_id") for a in entry["agents"]}
+
+
+def entry_for(entries, sid):
+    return next((e for e in entries if sid in sessions(e)), None)
+
+
 def now():
     return time.strftime("%Y-%m-%d %H:%M")
+
+
+def log_error(context):
+    """Append the exception being handled to the error log: the message for a HerdrError, else the traceback."""
+    import traceback
+    exc = sys.exc_info()[1]
+    msg = str(exc) if isinstance(exc, HerdrError) else traceback.format_exc()
+    with contextlib.suppress(OSError):
+        ensure_state()
+        with open(ERROR_LOG, "a") as f:
+            f.write(f"{now()} {context}\n{msg}\n")
+    return msg
 
 
 def context():
@@ -189,27 +261,14 @@ def real_agents():
 def claim(pane_id, kind):
     """Keep a hibernated pane in the sidebar with its own label and the unknown-state glyph. True if herdr took it.
 
-    herdr silently ignores the claim while it still holds the exited agent's session for the pane, and once it
-    has moved into that state it keeps ignoring it, so callers must wait_for_agent_drop() first.
+    herdr silently ignores the claim while it holds an exited agent's session for the pane, which is why the stub
+    runs in a fresh pane that never had an agent.
     """
     with contextlib.suppress(HerdrError):
         herdr("pane", "report-agent", pane_id, "--source", CLAIM_SOURCE, "--agent", CLAIM_AGENT, "--state", "unknown")
         herdr("pane", "report-metadata", pane_id, "--source", META_SOURCE, "--display-agent", f"{kind} · hibernated",
               "--state-label", "unknown=hibernated")
         return herdr("pane", "get", pane_id)["pane"].get("agent") == CLAIM_AGENT
-    return False
-
-
-def wait_for_agent_drop(pane_id, kind, timeout=15):
-    """Until herdr notices the agent exited. With only the shell in the foreground this takes about 2s; start
-    anything else first (the wake stub) and it can take 20s+, which is what used to lose the sidebar row."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        with contextlib.suppress(HerdrError):
-            pane = herdr("pane", "get", pane_id)["pane"]
-            if pane.get("agent") != kind and (pane.get("agent_session") or {}).get("agent") != kind:
-                return True
-        time.sleep(0.5)
     return False
 
 
@@ -384,39 +443,204 @@ def rss_mb(pane_id):
     return sum(int(x) for x in out.split() if x.isdigit()) // 1024
 
 
+@dataclass
+class Swap:
+    """One agent pane being swapped for a wake stub's pane."""
+    record: dict          # agent_record() of the agent
+    proc: dict            # the agent's process, from herdr pane process-info, or None
+    stub: str = None      # the stub's pane id
+    moved_out: bool = False
+
+    @property
+    def pane(self):
+        return self.record["pane_id"]
+
+
 def hibernate_tab(tab_id, force=False):
-    tab, ws, records, name, _ = check_tab(tab_id, "hibernate", force)
-    label = tab.get("label") or records[0]["title"][:30]
+    """Swap each agent pane in the tab for a pane showing its wake screen, then stop the agents out of sight.
+
+    Each stub starts in a pane of its own in a background tab and has drawn its screen before that pane moves in
+    beside its agent. The agent's pane then moves out to a background tab, where the agent is stopped and its pane
+    closed, so its exit output and the shell it returns to never show, and focus never moves. Until an agent's pane
+    has moved out, failure undoes everything for it; from then on, hibernating that agent goes ahead.
+    """
+    with exclusive(f"hibernate-{tab_id}", f"{tab_id} is already being hibernated"):
+        tab, ws, records, name, _ = check_tab(tab_id, "hibernate", force)
+        label = tab.get("label") or records[0]["title"][:30]
+        swaps = [Swap(r, agent_process(r["pane_id"], r["agent"])[0]) for r in records]
+        replaced, kept = None, 0
+        try:
+            for sw in swaps:
+                sw.stub = new_stub_pane(ws["workspace_id"], sw.record["cwd"])
+            replaced = record_hibernation(tab_id, ws, label, swaps)
+            for sw in swaps:
+                kept += start_stub(sw)
+            for sw in swaps:
+                swap_in(sw, tab_id, ws["workspace_id"], force)
+        except BaseException:
+            undo_hibernation(tab_id, swaps, replaced)
+            for sw in swaps:
+                if sw.moved_out:
+                    stop_agent(sw)
+            if any(sw.moved_out for sw in swaps):
+                mark_asleep(tab_id, label)
+            raise
+        freed = sum(stop_agent(sw) for sw in swaps)
+        mark_asleep(tab_id, label)
+    return name, freed, kept == len(swaps)
+
+
+def new_stub_pane(workspace_id, cwd):
+    """A shell pane in a new background tab, where the stub can start out of sight."""
+    return herdr("tab", "create", "--workspace", workspace_id, "--cwd", cwd, "--no-focus")["root_pane"]["pane_id"]
+
+
+def record_hibernation(tab_id, ws, label, swaps):
+    """Write the tab's hibernated entry, replacing any entries of the same sessions. Returns those, for undoing."""
+    sids = {sw.record["session_id"] for sw in swaps}
     with store() as entries:
-        entries[:] = [e for e in entries if key(e) != records[0]["session_id"]]
-        entries.append(new_entry(ws["workspace_id"], ws.get("label"), label, records, "hibernate",
-                                 hibernated={"tab_id": tab_id, "pane_ids": [r["pane_id"] for r in records],
+        replaced = [e for e in entries if sessions(e) & sids]
+        entries[:] = [e for e in entries if not sessions(e) & sids]
+        entries.append(new_entry(ws["workspace_id"], ws.get("label"), label, [sw.record for sw in swaps], "hibernate",
+                                 hibernated={"tab_id": tab_id, "pane_ids": [sw.stub for sw in swaps],
                                              "session": SESSION}))
-    freed = 0
-    for r in records:
-        proc, _ = agent_process(r["pane_id"], r["agent"])
-        if not proc:
-            continue
-        freed += rss_mb(r["pane_id"])
-        os.kill(proc["pid"], signal.SIGTERM)
-    kept = 0
-    for r in records:
-        wait_for_shell(r["pane_id"])
-        wait_for_agent_drop(r["pane_id"], r["agent"])
-        kept += claim(r["pane_id"], r["agent"])  # before the stub starts; see wait_for_agent_drop
-        herdr("pane", "run", r["pane_id"], shlex.join([SELF, "wake", r["session_id"]]))
-    if not label.startswith(ASLEEP):
-        herdr("tab", "rename", tab_id, ASLEEP + label)
-    return name, freed, kept == len(records)
+        prune_wake_files(entries)
+    return replaced
 
 
-def wait_for_shell(pane_id, timeout=15):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if is_shell(foreground(pane_id).get("foreground_processes", [])):
+def undo_hibernation(tab_id, swaps, replaced):
+    """After a failed hibernate: close the stubs of agents still in place and drop them from the entry, restoring
+    the entries it replaced when no agent is left in it."""
+    for sw in swaps:
+        if sw.stub and not sw.moved_out:
+            with contextlib.suppress(HerdrError):
+                herdr("pane", "close", sw.stub)
+    if replaced is None:
+        return
+    gone = {sw.record["session_id"] for sw in swaps if not sw.moved_out}
+    with store() as entries:
+        e = next((x for x in entries if (x.get("hibernated") or {}).get("tab_id") == tab_id
+                  and sessions(x) & gone), None)
+        if not e:
             return
-        time.sleep(0.3)
-    raise HerdrError(f"{pane_id}: agent did not exit within {timeout}s")
+        keep = [i for i, a in enumerate(e["agents"]) if a.get("session_id") not in gone]
+        if keep:
+            e["agents"] = [e["agents"][i] for i in keep]
+            e["hibernated"]["pane_ids"] = [e["hibernated"]["pane_ids"][i] for i in keep]
+        else:
+            entries.remove(e)
+            entries.extend(replaced)
+        prune_wake_files(entries)
+
+
+def start_stub(sw):
+    """Run the wake stub in its pane and wait until its screen is up. True if herdr kept the sidebar claim."""
+    sid, agent_pane = sw.record["session_id"], herdr("pane", "get", sw.pane)["pane"]
+    save_snapshot(sw.pane, sid)
+    kept = claim(sw.stub, sw.record["agent"])
+    argv = [SELF, "wake", sid]
+    size = pane_size(sw.proc)
+    if size:
+        # the size the stub's pane will have once moved in, so nothing visibly moves when it gets there
+        argv.append(f"--size={size[0]}x{size[1]}")
+    if not (agent_pane.get("scroll") or {}).get("max_offset_from_bottom"):
+        # no scrollback: the agent drew on the alternate screen
+        argv.append("--alt-screen")
+    ready = wake_path(sid, "ready")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(ready)
+    herdr("pane", "run", sw.stub, shlex.join(argv))
+    if not wait_for(lambda: os.path.exists(ready), timeout=10, interval=0.02):
+        raise HerdrError(f"{sw.stub}: the wake stub didn't start within 10s")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(ready)
+    return kept
+
+
+def pane_size(proc):
+    """(columns, rows) of the terminal a process runs in, which is what the stub compares its own against."""
+    if not proc:
+        return None
+    tty_name = subprocess.run(["ps", "-o", "tty=", "-p", str(proc["pid"])],
+                              capture_output=True, text=True).stdout.strip()
+    if not tty_name or "?" in tty_name:
+        return None
+    with contextlib.suppress(OSError):
+        fd = os.open(f"/dev/{tty_name}", os.O_RDONLY | os.O_NOCTTY)
+        try:
+            return tuple(os.get_terminal_size(fd))
+        finally:
+            os.close(fd)
+    return None
+
+
+def swap_in(sw, tab_id, workspace_id, force):
+    """Move the stub's pane in beside its agent, then the agent's pane out to a new background tab.
+
+    herdr applies a move at once but answers about 0.1 s later, so the second move starts as soon as the stub's
+    pane is in the tab (never before: an emptied tab closes itself) and both land within a frame or two.
+    """
+    agent_pane = herdr("pane", "get", sw.pane)["pane"]
+    if agent_pane.get("agent_status") in BUSY and not force:
+        raise HerdrError(f"{sw.pane}: agent became {agent_pane['agent_status']}, not hibernating it mid-turn")
+    move_in = herdr_async("pane", "move", sw.stub, "--tab", tab_id, "--split", "right", "--target-pane", sw.pane,
+                          "--ratio", "0.1", "--focus" if agent_pane.get("focused") else "--no-focus")
+    try:
+        if not wait_for(lambda: pane_tab(sw.stub) == tab_id, timeout=10):
+            raise HerdrError(f"{sw.stub} didn't arrive in {tab_id} within 10s")
+        move_out = herdr_async("pane", "move", sw.pane, "--new-tab", "--workspace", workspace_id, "--no-focus")
+        try:
+            herdr_result(move_out)
+        finally:
+            sw.moved_out = pane_tab(sw.pane) not in (tab_id, None)
+    finally:
+        herdr_result(move_in)
+
+
+def pane_tab(pane_id):
+    with contextlib.suppress(HerdrError):
+        return herdr("pane", "get", pane_id)["pane"].get("tab_id")
+    return None
+
+
+def stop_agent(sw):
+    """Stop an agent whose pane has moved out, then close that pane and with it its tab. Returns the MB freed."""
+    freed = 0
+    if sw.proc:
+        freed = rss_mb(sw.pane)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(sw.proc["pid"], signal.SIGTERM)
+        # closing the pane hangs up its terminal, so the agent gets to finish its own shutdown first
+        wait_for(lambda: not process_alive(sw.proc["pid"]), timeout=15, interval=0.02)
+    with contextlib.suppress(HerdrError):
+        herdr("pane", "close", sw.pane)
+    forget_live_pane(sw.pane)
+    return freed
+
+
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def forget_live_pane(pane_id):
+    """Drop a pane hibernate closed from the snapshot, so the close hooks never save its session as a closed tab:
+    the session lives on in the stub."""
+    with locked():
+        live = read_json(LIVE, {})
+        if live.pop(pane_id, None) is not None:
+            write_json(LIVE, live)
+
+
+def mark_asleep(tab_id, label):
+    if not label.startswith(ASLEEP):
+        with contextlib.suppress(HerdrError):
+            herdr("tab", "rename", tab_id, ASLEEP + label)
 
 
 def cmd_park(args):
@@ -463,54 +687,113 @@ def cmd_bulk(action, args):
         notify(f"hibernated {len(tabs)} tabs", f"freed ~{freed} MB")
 
 
-# Mouse reporting (every mode and encoding), focus events, bracketed paste, the kitty keyboard
-# protocol's pushed flags, and a hidden cursor.
-TERMINAL_RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[<99u\x1b[?25h"
+# ---------------------------------------------------------------- wake stub
+
+def wake_path(sid, kind):
+    """A file of the wake stub's for this session: "ansi" (the saved screen) or "ready" (its screen is up)."""
+    if not sid or not re.fullmatch(r"[\w.-]+", sid):
+        raise HerdrError(f"unusable session id {sid!r}")
+    return os.path.join(WAKE_DIR, f"{sid}.{kind}")
 
 
-def reset_terminal():
-    """Undo what a killed full-screen agent left on. Codex doesn't restore the terminal on SIGTERM, so the tty
-    stays raw (Enter sends \\r, which input() never sees as a line end) and mouse reports flood the prompt."""
-    if not sys.stdin.isatty():
+def save_snapshot(pane_id, sid):
+    """The pane's screen as the agent left it, for the wake stub to draw. It holds conversation text, so it is
+    readable by its owner only. Without it the stub shows a plain prompt."""
+    p = subprocess.run([HERDR, "pane", "read", pane_id, "--source", "visible", "--format", "ansi"],
+                       capture_output=True, text=True)
+    if p.returncode != 0 or not p.stdout.strip():
         return
-    subprocess.run(["stty", "sane"], stdin=sys.stdin, check=False)
-    sys.stdout.write(TERMINAL_RESET)
-    sys.stdout.flush()
+    path = wake_path(sid, "ansi")
+    try:
+        os.makedirs(WAKE_DIR, mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(p.stdout)
+        os.replace(tmp, path)
+    except OSError:
+        log_error(f"saving the screen of {pane_id}")
+
+
+def prune_wake_files(entries):
+    """Inside store(): remove wake files of sessions no hibernated entry holds."""
+    keep = {a.get("session_id") for e in entries if e.get("hibernated") for a in e["agents"]}
+    for path in glob.glob(os.path.join(WAKE_DIR, "*")):
+        if os.path.basename(path).split(".")[0] not in keep:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
+def plain_prompt(title, on_shown):
+    print(f"\n  hibernated: {title}\n  press Enter to resume (ctrl-c leaves a plain shell)\n")
+    on_shown()
+    try:
+        input()
+        return True
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def wake_options(args):
+    """(session id, size hint or None, whether to stay on the alternate screen) from the wake command's args."""
+    size = next((a.split("=", 1)[1] for a in args if re.fullmatch(r"--size=[1-9]\d*x[1-9]\d*", a)), None)
+    return args[0], tuple(int(n) for n in size.split("x")) if size else None, "--alt-screen" in args
 
 
 def cmd_wake(args):
-    """Runs inside a hibernated pane: wait for Enter, then exec the agent back into its session."""
-    sid = args[0]
-    reset_terminal()
-    entry = next((e for e in load() if key(e) == sid), None)
-    agent = next((a for e in ([entry] if entry else []) for a in e["agents"] if a["session_id"] == sid), None)
+    """Runs inside a hibernated pane: show the wake screen until Enter, then exec the agent back into its session.
+
+    herdr-park wake SESSION_ID [--size=COLSxROWS] [--alt-screen]
+    """
+    sid, size_hint, alt_screen = wake_options(args)
+    entry = entry_for(load(), sid)
+    agent = next((a for a in (entry or {}).get("agents", []) if a.get("session_id") == sid), None)
     title = (agent or {}).get("title") or sid[:8]
-    print(f"\n  hibernated: {title}\n  press Enter to resume (ctrl-c leaves a plain shell)\n")
+    since = f"since {entry['parked_at']}" if entry else ""
     pane_id = os.environ.get("HERDR_PANE_ID")
-    try:
-        input()
-    except (EOFError, KeyboardInterrupt):
+
+    def report_ready():
+        with contextlib.suppress(OSError):
+            os.makedirs(WAKE_DIR, mode=0o700, exist_ok=True)
+            open(wake_path(sid, "ready"), "w").close()
+
+    snapshot = None
+    with contextlib.suppress(OSError):
+        with open(wake_path(sid, "ansi"), errors="ignore") as f:
+            snapshot = f.read()
+    if snapshot and sys.stdin.isatty():
+        try:
+            screen = wake_screen.WakeScreen(snapshot, title, since, size_hint, stay_on_alt_screen=alt_screen)
+            wake = screen.run(on_first_frame=report_ready)
+        except Exception:  # noqa: BLE001 - a broken screen must never cost the session
+            log_error(f"wake {sid}")
+            wake = plain_prompt(title, report_ready)
+    else:
+        wake = plain_prompt(title, report_ready)
+    if not wake:
         release(pane_id)  # a plain shell now; the picker can still resume it here
         print(f"left as a shell; resume with: {shlex.join(resume_argv(agent) if agent else ['claude', '--resume', sid])}")
         return
     argv = resume_argv(agent) if agent else ["claude", "--resume", sid]
     release(pane_id)
-    finish_wake(sid, pane_id)
+    finish_wake(sid)
     os.execvp(argv[0], argv)
 
 
-def finish_wake(sid, pane_id):
-    """This pane's agent is back: forget it, and once the whole tab is awake drop the entry and the zz marker."""
+def finish_wake(sid):
+    """This session's agent is back: forget its pane, and once the whole tab is awake drop the entry and the zz
+    marker. pane_ids stays index-aligned with agents, a woken one becoming None."""
     rename = None
     with store() as entries:
-        e = next((x for x in entries if key(x) == sid and x.get("hibernated")), None)
+        e = next((x for x in entries if x.get("hibernated") and sid in sessions(x)), None)
         if e:
-            left = [p for p in e["hibernated"]["pane_ids"] if p != pane_id]
-            if left:
-                e["hibernated"]["pane_ids"] = left
-            else:
+            h = e["hibernated"]
+            for i, a in enumerate(e["agents"]):
+                if a.get("session_id") == sid:
+                    h["pane_ids"][i] = None
+            if not any(h["pane_ids"]):
                 entries.remove(e)
-                rename = (e["hibernated"]["tab_id"], e["tab_label"])
+                rename = (h["tab_id"], e["tab_label"])
+        prune_wake_files(entries)
     if rename:
         with contextlib.suppress(HerdrError):
             herdr("tab", "rename", *rename)
@@ -552,17 +835,18 @@ def agent_running(pane_id):
 def wake_in_place(e, focus):
     """A hibernated tab that still exists: nudge its wake stub, or resume in its shell. False if it's gone."""
     h = e["hibernated"]
+    asleep = [(p, a) for p, a in zip(h["pane_ids"], e["agents"]) if p]
     live = {p["pane_id"] for p in herdr("pane", "list")["panes"]}
-    if not all(p in live for p in h["pane_ids"]):
+    if not asleep or not all(p in live for p, _ in asleep):
         return False
-    for pane_id, agent in zip(h["pane_ids"], e["agents"]):
+    for pane_id, agent in asleep:
         procs = foreground(pane_id).get("foreground_processes", [])
         if is_stub(procs):
             herdr("pane", "send-keys", pane_id, "enter")
         elif is_shell(procs):
             release(pane_id)
             herdr("pane", "run", pane_id, shlex.join(resume_argv(agent)))
-            finish_wake(agent["session_id"], pane_id)
+            finish_wake(agent["session_id"])
         else:
             return False
     if focus:
@@ -628,6 +912,7 @@ def refresh_live(reset=False):
     ws = {w["workspace_id"]: w.get("label") for w in herdr("workspace", "list")["workspaces"]}
     tabs = {t["tab_id"]: t.get("label") for t in herdr("tab", "list")["tabs"]}
     panes = {p["pane_id"] for p in herdr("pane", "list")["panes"]}
+    agents = [a for a in agents if a["pane_id"] in panes]  # the agent list can keep a closed pane for a moment
     t = time.time()
     with locked():
         live = {} if reset else read_json(LIVE, {})  # after a server restart pane ids can differ: start over
@@ -1048,13 +1333,8 @@ def main():
         COMMANDS[argv[0]](argv[1:])
     except KeyboardInterrupt:
         pass
-    except Exception as exc:  # noqa: BLE001 - popups and hooks close on exit, so every failure is logged
-        import traceback
-        msg = str(exc) if isinstance(exc, HerdrError) else traceback.format_exc()
-        with contextlib.suppress(OSError):
-            ensure_state()
-            with open(ERROR_LOG, "a") as f:
-                f.write(f"{now()} {' '.join(argv)}\n{msg}\n")
+    except Exception:  # noqa: BLE001 - popups and hooks close on exit, so every failure is logged
+        msg = log_error(" ".join(argv))
         if popup:
             print(f"\nherdr-park: {msg}\n\npress enter to close")
             with contextlib.suppress(EOFError, KeyboardInterrupt):

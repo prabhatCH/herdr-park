@@ -1,4 +1,5 @@
-# herdr-park demo: hibernate idle Claude tabs, watch the memory drop, resume one from the picker.
+# herdr-park demo: hibernate idle Claude tabs, watch the memory drop, look inside one and resume it, then resume
+# another from the picker.
 Output demo.mp4
 Output demo.gif
 
@@ -25,12 +26,21 @@ Sleep 500ms
 Type "herdr-park hibernate-idle -y"
 Sleep 500ms
 Enter
-Sleep 6s
+Sleep 9s
 
+Ctrl+B
+Type "2"
+Sleep 3.5s
+Enter
+Sleep 5s
+
+Ctrl+B
+Type "1"
+Sleep 1s
 Ctrl+B
 Type "u"
 Sleep 1.5s
-Type "rate"
+Type "flaky"
 Sleep 1s
 Enter
 Sleep 5s

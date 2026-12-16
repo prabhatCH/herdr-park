@@ -9,6 +9,7 @@ It never shows your real tabs:
 - **Outside your home folder:** the project lives in `/Users/Shared/code/storefront-api` on macOS (`/tmp/code/storefront-api` elsewhere), because the restore picker shows full paths.
 - **Saved entries set aside:** your saved entries are moved aside for the recording and put back afterwards, since the picker is shared across sessions.
 - **No other machines:** herdr's sidebar lists saved SSH machines and their tabs, so the recording's herdr client runs with an empty state folder and sees none.
+- **Its own herdr config:** `herdr-config.toml` turns on in-app toasts and binds the restore key, so your own config doesn't change the recording.
 - **Anonymous prompt:** panes use a minimal prompt (`storefront-api ❯`), and VHS records only its own terminal.
 - **No home path:** herdr-park types its own absolute path into a hibernated pane (the wake command), so the demo runs a copy from `/Users/Shared/code/bin/` instead of this checkout.
 

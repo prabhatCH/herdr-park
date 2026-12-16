@@ -10,6 +10,6 @@ CLIENT_STATE="$(mktemp -d)"
 trap 'clean "$DEMO/teardown.sh"; rm -rf "$CLIENT_STATE"' EXIT
 cd "$DEMO"
 clean node setup.mjs
-clean env ZDOTDIR="$DEMO/zdotdir" XDG_STATE_HOME="$CLIENT_STATE" vhs demo.tape
+clean env ZDOTDIR="$DEMO/zdotdir" XDG_STATE_HOME="$CLIENT_STATE" HERDR_CONFIG_PATH="$DEMO/herdr-config.toml" vhs demo.tape
 mv demo.gif demo.mp4 "$DEMO/../docs/"
 echo "wrote docs/demo.gif and docs/demo.mp4. Check every frame before publishing."
